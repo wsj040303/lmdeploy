@@ -138,8 +138,10 @@ def awq_linear_kernel(
     # ----------------------------------------------------------
     # Create pointers for the first blocks of A and B.
     offs_am = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
-    offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
+    offs_bn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     BLOCK_SIZE_QN: tl.constexpr = BLOCK_SIZE_N // 8
+    QN: tl.constexpr = N // 8
+    EVEN_N: tl.constexpr = N % BLOCK_SIZE_N == 0
     offs_wn = pid_n * BLOCK_SIZE_QN + tl.arange(0, BLOCK_SIZE_QN)
     offs_k = tl.arange(0, BLOCK_SIZE_K)
     a_ptrs = a_ptr + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
@@ -156,15 +158,33 @@ def awq_linear_kernel(
 
     k_start = kid
     k_last = K // BLOCK_SIZE_K
+    k_valid = k_start < k_last
+    wn_mask = offs_wn < QN
+    bn_mask = offs_bn < N
 
     # prefetch
     a_ptrs += k_start * BLOCK_SIZE_K * stride_ak
     qw_ptrs += k_start * BLOCK_SIZE_K * stride_wk
     s_ptrs += k_start * stride_sk
     qz_ptrs += k_start * stride_zk
-    qw = tl.load(qw_ptrs)
-    qz = tl.load(qz_ptrs)[None, :]
-    s = tl.load(s_ptrs)[None, :]
+    if EVEN_N:
+        if SPLIT_K > k_last:
+            qw = tl.load(qw_ptrs, mask=k_valid, other=0)
+            qz = tl.load(qz_ptrs, mask=k_valid, other=0)[None, :]
+            s = tl.load(s_ptrs, mask=k_valid, other=0.0)[None, :]
+        else:
+            qw = tl.load(qw_ptrs)
+            qz = tl.load(qz_ptrs)[None, :]
+            s = tl.load(s_ptrs)[None, :]
+    else:
+        if SPLIT_K > k_last:
+            qw = tl.load(qw_ptrs, mask=k_valid & wn_mask[None, :], other=0)
+            qz = tl.load(qz_ptrs, mask=k_valid & wn_mask, other=0)[None, :]
+            s = tl.load(s_ptrs, mask=k_valid & bn_mask, other=0.0)[None, :]
+        else:
+            qw = tl.load(qw_ptrs, mask=wn_mask[None, :], other=0)
+            qz = tl.load(qz_ptrs, mask=wn_mask, other=0)[None, :]
+            s = tl.load(s_ptrs, mask=bn_mask, other=0.0)[None, :]
     qw_ptrs += SPLIT_K * BLOCK_SIZE_K * stride_wk
     s_ptrs += SPLIT_K * stride_sk
     qz_ptrs += SPLIT_K * stride_zk
@@ -181,9 +201,14 @@ def awq_linear_kernel(
 
         # load next q
         mask = k + SPLIT_K < k_last
-        qz = tl.load(qz_ptrs, mask=mask)[None, :]
-        s = tl.load(s_ptrs, mask=mask)[None, :]
-        qw = tl.load(qw_ptrs, mask=mask)
+        if EVEN_N:
+            qz = tl.load(qz_ptrs, mask=mask, other=0)[None, :]
+            s = tl.load(s_ptrs, mask=mask, other=0.0)[None, :]
+            qw = tl.load(qw_ptrs, mask=mask, other=0)
+        else:
+            qz = tl.load(qz_ptrs, mask=mask & wn_mask, other=0)[None, :]
+            s = tl.load(s_ptrs, mask=mask & bn_mask, other=0.0)[None, :]
+            qw = tl.load(qw_ptrs, mask=mask & wn_mask[None, :], other=0)
 
         # We accumulate along the K dimension.
         accumulator = tl.dot(a, b, acc=accumulator)
@@ -204,6 +229,8 @@ def awq_linear_kernel(
     c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
 
     if SPLIT_K > 1:
+        if SPLIT_K > k_last:
+            c_mask = c_mask & k_valid
         tl.atomic_add(c_ptrs, c, mask=c_mask, sem='relaxed', scope='gpu')
     else:
         tl.store(c_ptrs, c, mask=c_mask)
@@ -214,8 +241,11 @@ def awq_linear(x, qweight, scales, qzeros):
     M = x.size(0)
     K = qweight.size(0)
     N = scales.size(1)
-    group_size = K // scales.size(0)
-    SPLIT_K = max(1, K // 4096)
+    if M == 0 or N == 0:
+        return scales.new_empty(M, N)
+    num_k_groups = scales.size(0)
+    group_size = K // num_k_groups
+    SPLIT_K = min(max(1, K // 4096), num_k_groups)
 
     def grid(META):
         """grid."""
